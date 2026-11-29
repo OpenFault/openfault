@@ -73,7 +73,7 @@ SENTRY_URL=https://errors.example.com SENTRY_ORG=<org> SENTRY_PROJECT=<project-s
 
 ## iOS app
 
-Coming soon to the App Store. Triage from your phone, with push alerts and Home Screen widgets. Pair it from Settings → Devices.
+The OpenFault iOS app is [free on the App Store](https://apps.apple.com/in/app/openfault/id6825214573). Triage from your phone, with push alerts and Home Screen widgets. Pair it from Settings → Devices.
 
 ## Roadmap and feedback
 
