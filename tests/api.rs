@@ -258,7 +258,6 @@ async fn actions_regression_mute_delete() {
     // mute until 2 events in 60 min; events older than the mute don't count
     let (_, v) = post(json!({"action": "mute", "after_count": 2, "window_min": 60})).await;
     assert_eq!(v["issue"]["status"], "muted");
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     post_fixture(&t, "node_exception.envelope", 1).await;
     wait_processed(&t.db).await;
     assert_eq!(status(&t).await, "muted");
@@ -434,6 +433,73 @@ async fn actions_regression_mute_delete() {
             .await
             .0,
         StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn volume_mute_counts_sampled_events_once() {
+    let t = setup().await;
+    post_fixture(&t, "node_exception.envelope", 1).await;
+    wait_processed(&t.db).await;
+    let id = q(&t.db, "SELECT id FROM issues").await;
+    let (s, _) = req(
+        &t,
+        "POST",
+        &format!("/api/v1/issues/{id}"),
+        ADMIN_W,
+        Some(json!({"action":"mute", "after_count":100, "window_min":60}).to_string()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    // The SDK retries one delivery. Only one of the two copies counts.
+    for _ in 0..2 {
+        let (s, _) = req(
+            &t,
+            "POST",
+            &format!("/api/1/envelope/?sentry_key={KEY}"),
+            "",
+            Some(include_str!("fixtures/real/node_exception.envelope").into()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    for _ in 0..98 {
+        post_fixture(&t, "node_exception.envelope", 1).await;
+    }
+    wait_processed(&t.db).await;
+    assert_eq!(
+        q(&t.db, "SELECT count(*) FROM issues WHERE status = 'muted'").await,
+        1
+    );
+    assert_eq!(q(&t.db, "SELECT event_count FROM issues").await, 100);
+    assert!(q(&t.db, "SELECT stored_count FROM issues").await < 100);
+    post_fixture(&t, "node_exception.envelope", 1).await;
+    wait_processed(&t.db).await;
+    assert_eq!(
+        q(
+            &t.db,
+            "SELECT count(*) FROM issues WHERE status = 'unresolved'"
+        )
+        .await,
+        1
+    );
+    post_fixture(&t, "node_exception.envelope", 1).await;
+    wait_processed(&t.db).await;
+    assert_eq!(
+        q(
+            &t.db,
+            "SELECT count(*) FROM issue_activity WHERE kind = 'unmuted_volume'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        q(
+            &t.db,
+            "SELECT count(*) FROM notif_queue WHERE kind = 'unmuted'"
+        )
+        .await,
+        1
     );
 }
 

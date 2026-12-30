@@ -20,7 +20,12 @@ async fn old_schema_upgrades_in_place() {
              INSERT INTO dsn_keys (project_id, public_key, created_at) VALUES (1, '{KEY}', 0);
              -- resolved-in-next-release from the old UI: no resolve_baseline column yet.
              INSERT INTO issues (id, project_id, fingerprint, title, status, resolved_next_release, first_seen, last_seen)
-               VALUES (7, 1, 'f', 'old', 'resolved', 1, 0, 0);"
+               VALUES (7, 1, 'f', 'old', 'resolved', 1, 0, 0);
+             INSERT INTO issues (id, project_id, fingerprint, title, status, mute_after_count, mute_window_min, first_seen, last_seen)
+               VALUES (8, 1, 'g', 'busy', 'muted', 3, 60, 0, 0);
+             INSERT INTO issue_activity (issue_id, kind, created_at) VALUES (8, 'mute', unixepoch() - 10);
+             INSERT INTO events (id, issue_id, project_id, received_at, payload)
+               VALUES ('before', 8, 1, unixepoch() - 11, x''), ('one', 8, 1, unixepoch(), x''), ('two', 8, 1, unixepoch(), x'');"
         ))
         .unwrap();
     }
@@ -45,6 +50,10 @@ async fn old_schema_upgrades_in_place() {
         1
     );
     let st = AppState::new(db.clone());
+    assert_eq!(
+        n("SELECT sum(count) FROM issue_mute_counts WHERE issue_id = 8").await,
+        2
+    );
     openfault::setup::ensure(&st).await.unwrap();
     assert_eq!(
         n("SELECT count(*) FROM setup_token").await,

@@ -223,6 +223,36 @@ fn timestamp(ev: &Value) -> Option<i64> {
     }
 }
 
+fn mute_volume_reached(
+    tx: &Transaction,
+    id: i64,
+    received: i64,
+    threshold: i64,
+    minutes: i64,
+) -> rusqlite::Result<bool> {
+    // An older event may still be queued when the mute starts.
+    let added = tx.execute(
+        "INSERT INTO issue_mute_counts (issue_id, received_at, count)
+         SELECT ?1, ?2, 1 WHERE ?2 >= coalesce((SELECT created_at FROM issue_activity
+           WHERE issue_id = ?1 AND kind = 'mute' ORDER BY id DESC LIMIT 1), 0)
+         ON CONFLICT DO UPDATE SET count = count + 1",
+        params![id, received],
+    )?;
+    if added == 0 {
+        return Ok(false);
+    }
+    let cutoff = received.saturating_sub(minutes.saturating_mul(60));
+    tx.execute(
+        "DELETE FROM issue_mute_counts WHERE issue_id = ?1 AND received_at < ?2",
+        params![id, cutoff],
+    )?;
+    tx.query_row(
+        "SELECT coalesce(sum(count), 0) >= ?2 FROM issue_mute_counts WHERE issue_id = ?1 AND received_at <= ?3",
+        params![id, threshold, received],
+        |r| r.get(0),
+    )
+}
+
 fn process_one(
     tx: &Transaction,
     rules: &[normalize::Rule],
@@ -284,17 +314,10 @@ fn process_one(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
             )?;
             if status == "muted" {
-                // ponytail: volume counts stored events (+ this one); above 25/hour sampling undercounts, use issue_hourly if that matters.
                 let unmute = if mute_until.is_some_and(|u| received >= u) {
                     Some("unmuted_expired")
                 } else if let (Some(n), Some(w)) = (after, window) {
-                    let seen: i64 = tx.query_row(
-                        "SELECT count(*) FROM events WHERE issue_id = ?1 AND received_at >= ?2
-                           AND received_at > coalesce((SELECT max(created_at) FROM issue_activity WHERE issue_id = ?1 AND kind = 'mute'), 0)",
-                        params![id, received - w * 60],
-                        |r| r.get(0),
-                    )?;
-                    (seen + 1 >= n).then_some("unmuted_volume")
+                    mute_volume_reached(tx, id, received, n, w)?.then_some("unmuted_volume")
                 } else {
                     None
                 };
@@ -515,6 +538,32 @@ pub async fn housekeeping(db: Db) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn volume_mute_uses_a_rolling_window_and_resets_on_remute() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../schema.sql")).unwrap();
+        c.execute_batch(
+            "INSERT INTO orgs (id, name, slug, created_at) VALUES (1, 'o', 'o', 0);
+             INSERT INTO projects (id, org_id, slug, name, created_at) VALUES (1, 1, 'p', 'p', 0);
+             INSERT INTO issues (id, project_id, fingerprint, title, status, first_seen, last_seen)
+             VALUES (1, 1, 'a', 't', 'muted', 0, 0);
+             INSERT INTO issue_activity (issue_id, kind, created_at) VALUES (1, 'mute', 3590);",
+        )
+        .unwrap();
+        let tx = c.transaction().unwrap();
+        let reached = |t| super::mute_volume_reached(&tx, 1, t, 3, 1).unwrap();
+        assert!(!reached(3589)); // queued before mute
+        assert!(!reached(3590));
+        assert!(!reached(3590));
+        assert!(reached(3650)); // inclusive cutoff across the hour
+        assert!(!reached(3651)); // both receipts at 3590 expired
+        tx.execute("UPDATE issues SET status = 'muted' WHERE id = 1", [])
+            .unwrap();
+        assert!(!reached(3651));
+        assert!(!reached(3651));
+        assert!(reached(3651));
+    }
+
     #[test]
     fn expire_mutes_without_events() {
         let c = rusqlite::Connection::open_in_memory().unwrap();

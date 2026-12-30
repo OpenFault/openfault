@@ -1,4 +1,4 @@
--- OpenFault schema v1. ponytail: no migration framework; v2 adds `ALTER`s keyed on schema_version.
+-- OpenFault schema. Db::open applies data migrations after creating missing tables.
 -- Timestamps are unix seconds (INTEGER).
 CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
 
@@ -58,6 +58,14 @@ CREATE INDEX IF NOT EXISTS seen_events_received ON seen_events(received_at);
 CREATE TABLE IF NOT EXISTS issue_hourly (
   issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, hour_ts INTEGER NOT NULL,
   count INTEGER NOT NULL DEFAULT 0, user_count_est INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (issue_id, hour_ts));
+-- Only active volume mutes need second precision across hour boundaries.
+CREATE TABLE IF NOT EXISTS issue_mute_counts (
+  issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, received_at INTEGER NOT NULL,
+  count INTEGER NOT NULL, PRIMARY KEY (issue_id, received_at)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS reset_mute_counts AFTER UPDATE OF status ON issues
+WHEN OLD.status = 'muted' BEGIN
+  DELETE FROM issue_mute_counts WHERE issue_id = OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS project_hourly (
   project_id INTEGER NOT NULL, hour_ts INTEGER NOT NULL, received INTEGER NOT NULL DEFAULT 0,
   stored INTEGER NOT NULL DEFAULT 0, dropped INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, hour_ts));
@@ -73,6 +81,7 @@ CREATE TABLE IF NOT EXISTS releases (
 CREATE TABLE IF NOT EXISTS issue_activity (
   id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, user_id INTEGER,
   kind TEXT NOT NULL, data_json TEXT, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS issue_mutes ON issue_activity(issue_id, id) WHERE kind = 'mute';
 CREATE TABLE IF NOT EXISTS artifact_bundles (
   id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, debug_id TEXT NOT NULL,
   minified_cache BLOB, map_cache BLOB, created_at INTEGER NOT NULL);
