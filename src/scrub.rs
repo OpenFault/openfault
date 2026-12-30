@@ -110,12 +110,12 @@ fn query_string(v: &mut Value) {
     }
 }
 
-fn each<'a>(v: &'a mut Value, path: &[&str]) -> Option<&'a mut Vec<Value>> {
-    let mut cur = v;
-    for p in path {
-        cur = cur.get_mut(*p)?;
+/// Sentry SDKs send breadcrumbs and exceptions as arrays or wrapped in {"values": [...]}.
+fn entries<'a>(ev: &'a mut Value, field: &str) -> Option<&'a mut Vec<Value>> {
+    match ev.get_mut(field)? {
+        Value::Array(entries) => Some(entries),
+        obj => obj.get_mut("values")?.as_array_mut(),
     }
-    cur.as_array_mut()
 }
 
 /// Scrub an event in place before anything is stored (PLAN §4).
@@ -140,9 +140,12 @@ pub fn scrub(ev: &mut Value, store_ip: bool) {
             keys(x);
         }
     }
-    if let Some(excs) = each(ev, &["exception", "values"]) {
+    if let Some(excs) = entries(ev, "exception") {
         for e in excs {
-            if let Some(frames) = each(e, &["stacktrace", "frames"]) {
+            if let Some(frames) = e
+                .pointer_mut("/stacktrace/frames")
+                .and_then(Value::as_array_mut)
+            {
                 for f in frames {
                     if let Some(vars) = f.get_mut("vars") {
                         keys(vars);
@@ -151,7 +154,7 @@ pub fn scrub(ev: &mut Value, store_ip: bool) {
             }
         }
     }
-    if let Some(crumbs) = each(ev, &["breadcrumbs", "values"]) {
+    if let Some(crumbs) = entries(ev, "breadcrumbs") {
         for b in crumbs {
             if let Some(d) = b.get_mut("data") {
                 keys(d);

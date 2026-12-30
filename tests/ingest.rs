@@ -23,12 +23,16 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 async fn setup() -> (Router, Db, tempfile::TempDir) {
+    let (st, dir) = seeded_state().await;
+    tokio::spawn(process::run(st.db.clone(), st.notify.clone()));
+    (app(st.clone()), st.db, dir)
+}
+
+async fn seeded_state() -> (AppState, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(&dir.path().join("t.db")).unwrap();
     db.write(|c| seed_dev(c, KEY)).await.unwrap();
-    let st = AppState::new(db.clone());
-    tokio::spawn(process::run(db.clone(), st.notify.clone()));
-    (app(st), db, dir)
+    (AppState::new(db), dir)
 }
 
 async fn post(
@@ -198,6 +202,44 @@ async fn fixtures_land_as_one_issue_per_bug() {
     assert_eq!(ev["extra"]["api_key"], "[Filtered]");
     assert_eq!(ev["user"]["email"], "jane@example.com");
     assert!(ev["user"].get("ip_address").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_sdk_lists_are_scrubbed_before_storage() {
+    let (st, _dir) = seeded_state().await;
+    let app = app(st.clone());
+    let event = serde_json::json!({
+        "breadcrumbs": [
+            {"message": "clicked button"},
+            {"data": {"password": "synthetic-secret", "status": 200}}
+        ],
+        "exception": [{"stacktrace": {"frames": [{"vars": {
+            "token": "synthetic-secret", "line": 42
+        }}]}}]
+    });
+    let body = format!("{{}}\n{{\"type\":\"event\"}}\n{event}\n");
+    let (status, _, _) = post(
+        &app,
+        "/api/1/envelope/",
+        body.into_bytes(),
+        &[("x-sentry-auth", AUTH)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // No worker: check the first durable copy, before processing.
+    let body: Vec<u8> = st
+        .db
+        .read(|c| c.query_row("SELECT body FROM inbox", [], |r| r.get(0)))
+        .await
+        .unwrap();
+    let ev: Value = serde_json::from_slice(&zstd::decode_all(&body[..]).unwrap()).unwrap();
+    let data = &ev["breadcrumbs"][1]["data"];
+    assert_eq!(data["password"], "[Filtered]");
+    assert_eq!(data["status"], 200);
+    let vars = &ev["exception"][0]["stacktrace"]["frames"][0]["vars"];
+    assert_eq!(vars["token"], "[Filtered]");
+    assert_eq!(vars["line"], 42);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -62,6 +62,24 @@ impl Db {
             )));
         }
         w.execute_batch(include_str!("schema.sql"))?;
+        let tx = w.transaction()?;
+        if tx.execute(
+            "UPDATE schema_version SET version = 2 WHERE version = 1",
+            [],
+        )? > 0
+        {
+            // Sampled-out events from before the upgrade have no per-issue receipt time.
+            tx.execute(
+                "INSERT INTO issue_mute_counts (issue_id, received_at, count)
+                 SELECT i.id, e.received_at, count(*) FROM issues i JOIN events e ON e.issue_id = i.id
+                 WHERE i.status = 'muted' AND i.mute_after_count IS NOT NULL AND i.mute_window_min IS NOT NULL
+                   AND e.received_at >= ?1 - i.mute_window_min * 60
+                   AND e.received_at > coalesce((SELECT created_at FROM issue_activity WHERE issue_id = i.id AND kind = 'mute' ORDER BY id DESC LIMIT 1), 0)
+                 GROUP BY i.id, e.received_at",
+                [now()],
+            )?;
+        }
+        tx.commit()?;
         crate::notify::migrate(&w)?;
         // resolve_baseline: latest release when resolved-in-next-release (process::upsert_release).
         let has: bool = w.query_row(
